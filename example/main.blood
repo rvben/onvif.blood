@@ -1,0 +1,8 @@
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { onvif.Error, std.sys.IoError } {
+    let xml = "<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\"><e:Body><GetStreamUriResponse xmlns=\"http://www.onvif.org/ver10/media/wsdl\"><MediaUri><q:Uri xmlns:q=\"http://www.onvif.org/ver10/schema\">rtsp://192.0.2.10/live</q:Uri></MediaUri></GetStreamUriResponse></e:Body></e:Envelope>"
+    let reply = onvif.Answer.read(200, .None, std.bytes.of_str(xml))?
+    let uri = reply.stream_uri()?
+    std.sys.Stdio.write_out("$uri\n")?
+}

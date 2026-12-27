@@ -1,0 +1,168 @@
+namespace onvif
+
+priv const MAX_DATAGRAM: u64 = 65_535
+priv const MAX_MATCHES: u64 = 8
+priv const MAX_LIST: u64 = 32
+
+/// A camera that answered a probe.
+pub struct Discovered {
+    /// The camera's endpoint reference, normally `urn:uuid:…`, stable across
+    /// address changes.
+    pub endpoint: str
+    /// The IPv4 address the reply came from.
+    pub address: str
+    /// The device service, reachable at `address` when the camera offers http.
+    pub url: str
+    /// Every http or https address the camera listed.
+    pub xaddrs: Vec<str>
+    pub scopes: Vec<str>
+    pub name: Option<str>
+    pub manufacturer: Option<str>
+    pub model: Option<str>
+    pub hardware: Option<str>
+}
+
+/// The multicast probe for network video transmitters. `message_id` is a fresh
+/// `uuid:` name.
+pub fn probe(message_id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(900)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><e:Header>")
+    element(mut out, "a:MessageID", message_id)
+    out.push_str("<a:To e:mustUnderstand=\"true\">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To><a:Action e:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) <= 32 {
+            if i > start && out.len() < MAX_LIST && i - start <= 512 { out.push(s[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+/// Percent decoding. A broken escape stays as written, and a result that is
+/// not UTF-8 or holds control characters is refused.
+priv fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            if hex(s.byte(i + 1)) is .Some(high) {
+                if hex(s.byte(i + 2)) is .Some(low) {
+                    let decoded = high * 16 + low
+                    if decoded < 32 || decoded == 127 { return .None }
+                    out.push_byte(decoded)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The first scope under `onvif://www.onvif.org/<category>/`.
+priv fn scope_value(scopes: Vec<str>, category: str) -> Option<str> {
+    let prefix = "onvif://www.onvif.org/$category/"
+    for s in scopes {
+        if s.len() > prefix.len() && lower(s).starts_with(prefix) {
+            let .Some(value) = percent_decode(s[prefix.len()..s.len()].clone()) else { continue }
+            if !value.trim().is_empty() { return .Some(value.trim().clone()) }
+        }
+    }
+    .None
+}
+
+priv fn is_ipv4(s: str) -> bool {
+    let parts: u64 = 1
+    let value: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 46 {
+            if digits == 0 { return false }
+            parts = parts + 1
+            value = 0
+            digits = 0
+        } else if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48).to_u64()
+            digits = digits + 1
+            if digits > 3 || value > 255 { return false }
+        } else {
+            return false
+        }
+    }
+    parts == 4 && digits > 0
+}
+
+priv fn choose_url(xaddrs: Vec<str>, address: str) -> Option<str> {
+    for x in xaddrs {
+        let .Some(u) = split_url(x) else { continue }
+        if u.host == address { return .Some(x.clone()) }
+    }
+    // The camera lists addresses it does not answer on: keep the port and path
+    // and use the address that did answer.
+    for x in xaddrs {
+        let .Some(u) = split_url(x) else { continue }
+        if is_ipv4(u.host) { return with_host(x, address) }
+    }
+    if xaddrs.is_empty() { .None } else { with_host(xaddrs[0], address) }
+}
+
+/// The cameras in one datagram received in answer to `probe`. `from` is the
+/// IPv4 address it came from. Only that address is used for `url`, so a forged
+/// reply cannot send the login to a third host.
+pub fn probe_matches(datagram: [u8], from: str) -> Vec<Discovered> fails { Error } {
+    if datagram.len() > MAX_DATAGRAM { fail .TooLarge }
+    if !is_ipv4(from) { fail .Missing { what: "sender address" } }
+    let tree = parse_tree(datagram)?
+    let .Some(body) = soap_body(tree) else { fail .NotSoap }
+    let .Some(matches) = child_of(tree, body, NS_DISCOVERY, "ProbeMatches") else {
+        fail .Missing { what: "ProbeMatches" }
+    }
+    let out: Vec<Discovered> = Vec.new()
+    for m in named_children(tree, matches, NS_DISCOVERY, "ProbeMatch") {
+        if out.len() >= MAX_MATCHES { break }
+        let xaddrs: Vec<str> = Vec.new()
+        for x in words(field_of(tree, m, NS_DISCOVERY, "XAddrs") ?? "") {
+            if split_url(x).is_some() { xaddrs.push(x.clone()) }
+        }
+        let .Some(url) = choose_url(xaddrs, from) else { continue }
+        let scopes = words(field_of(tree, m, NS_DISCOVERY, "Scopes") ?? "")
+        let endpoint: str = ""
+        if find_element(tree, m, NS_WSA_2004, "Address") is .Some(a) { endpoint = text_of(tree, a) }
+        else if find_element(tree, m, NS_WSA, "Address") is .Some(a) { endpoint = text_of(tree, a) }
+        if endpoint.len() > 256 { endpoint = "" }
+        let name = scope_value(scopes, "name")
+        let manufacturer = scope_value(scopes, "manufacturer")
+        if manufacturer.is_none() { manufacturer = scope_value(scopes, "mfr") }
+        let hardware = scope_value(scopes, "hardware")
+        let model = scope_value(scopes, "model")
+        out.push(Discovered {
+            endpoint,
+            address: from.clone(),
+            url,
+            xaddrs,
+            scopes,
+            name,
+            manufacturer,
+            model,
+            hardware,
+        })
+    }
+    out
+}

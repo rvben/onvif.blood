@@ -1,0 +1,48 @@
+/// ONVIF messages: discovery, media profiles, PTZ and events, as bytes in and
+/// plain values out. Nothing here does I/O. Everything read from the network is
+/// bounded and yields a typed error rather than a trap.
+namespace onvif
+
+/// UDP port of WS-Discovery.
+pub const DISCOVERY_PORT: u16 = 3702
+/// Multicast group of WS-Discovery.
+pub const DISCOVERY_GROUP: str = "239.255.255.250"
+/// Largest answer that is parsed.
+pub const MAX_ANSWER_BYTES: u64 = 1_048_576
+
+/// Why an answer could not be used.
+@derive(Eq, Show)
+pub enum Error {
+    /// The answer exceeds a size, element or depth bound.
+    TooLarge,
+    /// The answer is not well formed XML in UTF-8.
+    Malformed,
+    /// The answer is XML but not a SOAP envelope.
+    NotSoap,
+    /// The camera wants HTTP authentication (digest or basic). `challenge` is
+    /// the WWW-Authenticate header.
+    HttpAuthRequired { challenge: str },
+    /// The camera refused the login, or the clock offset of the login is wrong.
+    NotAuthorized { reason: str },
+    /// Any other SOAP fault.
+    Fault { kind: FaultKind, reason: str },
+    /// An HTTP error without a SOAP fault.
+    HttpStatus { status: u16 },
+    /// The answer lacks a part that it must have.
+    Missing { what: str },
+}
+
+/// The class of a SOAP fault.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// The camera does not implement the call.
+    NotSupported,
+    /// A token (profile, preset, subscription) is unknown.
+    NotFound,
+    /// An argument was refused.
+    InvalidArgument,
+    /// A limit of the camera was reached, such as the number of subscriptions.
+    Busy,
+    /// Anything else.
+    Other,
+}

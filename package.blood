@@ -1,0 +1,7 @@
+Package {
+    name: "onvif"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

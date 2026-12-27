@@ -1,0 +1,108 @@
+namespace onvif
+
+priv const MAX_PROFILES: u64 = 32
+priv const MAX_PRESETS: u64 = 256
+priv const MAX_TOKEN: u64 = 256
+
+/// A media profile of a camera. A value the camera does not report is absent.
+pub struct Profile {
+    pub token: str
+    pub name: str
+    /// As the camera names it: `H264`, `JPEG`, `MPEG4`, or `H265` from newer ones.
+    pub codec: Option<str>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub fps: Option<u64>
+    /// Whether PTZ calls work with this profile.
+    pub ptz: bool
+}
+
+/// A stored PTZ position.
+pub struct Preset {
+    pub token: str
+    pub name: str
+}
+
+priv fn count_of(tree: Tree, n: u64, name: str) -> Option<u64> {
+    let .Some(text) = field_of(tree, n, NS_SCHEMA, name) else { return .None }
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn token_of(tree: Tree, n: u64) -> Option<str> {
+    let .Some(token) = attr_of(tree, n, "token") else { return .None }
+    if token.is_empty() || token.len() > MAX_TOKEN { .None } else { .Some(token) }
+}
+
+/// The answer to `Call.Profiles`, in the camera's order (the first is normally
+/// the main stream). Profiles without a usable token are left out.
+pub fn Answer.profiles(a: Answer) -> Vec<Profile> fails { Error } {
+    let r = response_of(a, NS_MEDIA, "GetProfilesResponse")?
+    let out: Vec<Profile> = Vec.new()
+    for p in named_children(a.tree, r, NS_MEDIA, "Profiles") {
+        if out.len() >= MAX_PROFILES { break }
+        let .Some(token) = token_of(a.tree, p) else { continue }
+        let profile = Profile {
+            name: field_of(a.tree, p, NS_SCHEMA, "Name") ?? token.clone(),
+            token,
+            codec: .None,
+            width: .None,
+            height: .None,
+            fps: .None,
+            ptz: child_of(a.tree, p, NS_SCHEMA, "PTZConfiguration").is_some(),
+        }
+        if child_of(a.tree, p, NS_SCHEMA, "VideoEncoderConfiguration") is .Some(e) {
+            profile.codec = field_of(a.tree, e, NS_SCHEMA, "Encoding")
+            if child_of(a.tree, e, NS_SCHEMA, "Resolution") is .Some(size) {
+                profile.width = count_of(a.tree, size, "Width")
+                profile.height = count_of(a.tree, size, "Height")
+            }
+            if child_of(a.tree, e, NS_SCHEMA, "RateControl") is .Some(rate) {
+                profile.fps = count_of(a.tree, rate, "FrameRateLimit")
+            }
+        }
+        out.push(profile)
+    }
+    out
+}
+
+priv fn media_uri(a: Answer, name: str) -> str fails { Error } {
+    let r = response_of(a, NS_MEDIA, name)?
+    let .Some(media) = child_of(a.tree, r, NS_MEDIA, "MediaUri") else { fail .Missing { what: "MediaUri" } }
+    let .Some(uri) = field_of(a.tree, media, NS_SCHEMA, "Uri") else { fail .Missing { what: "Uri" } }
+    if uri.len() > 2048 { fail .TooLarge }
+    for i in 0..uri.len() {
+        if uri.byte(i) <= 32 { fail .Malformed }
+    }
+    uri
+}
+
+/// The RTSP address from `Call.StreamUri`, without credentials.
+pub fn Answer.stream_uri(a: Answer) -> str fails { Error } {
+    let uri = media_uri(a, "GetStreamUriResponse")?
+    let low = lower(uri)
+    if !low.starts_with("rtsp://") && !low.starts_with("rtsps://") { fail .Missing { what: "rtsp address" } }
+    uri
+}
+
+/// The JPEG address from `Call.SnapshotUri`.
+pub fn Answer.snapshot_uri(a: Answer) -> str fails { Error } {
+    let uri = media_uri(a, "GetSnapshotUriResponse")?
+    if split_url(uri).is_none() { fail .Missing { what: "http address" } }
+    uri
+}
+
+/// The answer to `Call.GetPresets`.
+pub fn Answer.presets(a: Answer) -> Vec<Preset> fails { Error } {
+    let r = response_of(a, NS_PTZ, "GetPresetsResponse")?
+    let out: Vec<Preset> = Vec.new()
+    for p in named_children(a.tree, r, NS_PTZ, "Preset") {
+        if out.len() >= MAX_PRESETS { break }
+        let .Some(token) = token_of(a.tree, p) else { continue }
+        let name = field_of(a.tree, p, NS_SCHEMA, "Name") ?? token.clone()
+        out.push(Preset { token, name })
+    }
+    out
+}

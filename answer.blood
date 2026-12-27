@@ -1,0 +1,101 @@
+namespace onvif
+
+/// A successful SOAP answer, ready to be read as what was asked.
+pub struct Answer {
+    priv tree: Tree
+    priv body: u64
+}
+
+priv fn short(s: str) -> str {
+    if s.len() <= 300 { return s.clone() }
+    s[0..s.floor_char_boundary(300)].clone()
+}
+
+priv fn soap_body(tree: Tree) -> Option<u64> {
+    if tree.nodes[0].local != "Envelope" { return .None }
+    let ns = tree.nodes[0].ns
+    if ns != NS_SOAP12 && ns != NS_SOAP11 { return .None }
+    child_of(tree, 0, ns, "Body")
+}
+
+/// The part after the prefix of a qualified name in text, such as a fault code.
+priv fn local_part(s: str) -> str {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 58 { start = i + 1 }
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn fault_of(tree: Tree, body: u64) -> Option<Error> {
+    let ns = tree.nodes[0].ns
+    let .Some(fault) = child_of(tree, body, ns, "Fault") else { return .None }
+    let codes: str = ""
+    let reason: str = ""
+    // SOAP 1.2 nests Code/Subcode/Value; SOAP 1.1 has faultcode and faultstring.
+    for i in fault..tree.nodes[fault].end {
+        let local = tree.nodes[i].local
+        if local == "Value" || local == "faultcode" {
+            codes.push(local_part(text_of(tree, i)))
+            codes.push_byte(32)
+        } else if local == "Text" || local == "faultstring" {
+            if reason.is_empty() { reason = short(text_of(tree, i)) }
+        }
+    }
+    let low = lower("$codes$reason")
+    if reason.is_empty() { reason = short(codes.trim()) }
+    if low.contains("notauthorized") || low.contains("not authorized") || low.contains("failedauthentication")
+        || low.contains("unauthorized") {
+        return .Some(.NotAuthorized { reason })
+    }
+    let kind: FaultKind = if low.contains("notsupported") || low.contains("not supported")
+        || low.contains("notimplemented") || low.contains("not implemented") || low.contains("noptzprofile")
+        || low.contains("unknownaction") {
+        .NotSupported
+    } else if low.contains("noprofile") || low.contains("notoken") || low.contains("noentity")
+        || low.contains("resourceunknown") || low.contains("nosource") {
+        .NotFound
+    } else if low.contains("invalidarg") || low.contains("invalidargval") || low.contains("unacceptable") {
+        .InvalidArgument
+    } else if low.contains("maxpullpoints") || low.contains("maxnotificationproducers") || low.contains("busy")
+        || low.contains("toomany") || low.contains("reached the maximum") {
+        .Busy
+    } else {
+        .Other
+    }
+    .Some(.Fault { kind, reason })
+}
+
+/// Reads an HTTP answer. `www_authenticate` is that header of the answer, when
+/// present.
+pub fn Answer.read(status: u16, www_authenticate: Option<str>, body: [u8]) -> Answer fails { Error } {
+    if status == 401 {
+        if www_authenticate is .Some(challenge) {
+            fail .HttpAuthRequired { challenge: short(challenge) }
+        }
+    }
+    let ok = status >= 200 && status < 300
+    let parsed = try parse_tree(body)
+    let tree = match move parsed {
+        .Ok(t) => t,
+        .Err(e) => {
+            if status == 401 { fail .NotAuthorized { reason: "HTTP 401" } }
+            if !ok { fail .HttpStatus { status } }
+            fail e
+        },
+    }
+    let .Some(at) = soap_body(tree) else {
+        if status == 401 { fail .NotAuthorized { reason: "HTTP 401" } }
+        if !ok { fail .HttpStatus { status } }
+        fail .NotSoap
+    }
+    if fault_of(tree, at) is .Some(fault) { fail fault }
+    if status == 401 { fail .NotAuthorized { reason: "HTTP 401" } }
+    if !ok { fail .HttpStatus { status } }
+    Answer { tree, body: at }
+}
+
+priv fn response_of(a: Answer, ns: str, name: str) -> u64 fails { Error } {
+    let .Some(n) = child_of(a.tree, a.body, ns, name) else { fail .Missing { what: name.clone() } }
+    n
+}

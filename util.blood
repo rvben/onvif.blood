@@ -1,0 +1,159 @@
+namespace onvif
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar.
+priv fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn unix_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return .None }
+    let seconds = days_from_date(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    .Some(seconds * 1000)
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, value: i64, width: u64) {
+    let digits: str = ""
+    std.text.push_i64(mut digits, value)
+    let n = digits.len()
+    while n < width {
+        out.push_byte(48)
+        n = n + 1
+    }
+    out.push_str(digits)
+}
+
+/// `2026-03-04T05:06:07.089Z` for a Unix time in milliseconds, clamped to the
+/// years 1970 to 9999.
+priv fn utc_text(ms: i64) -> str {
+    let t = std.num.clamp(ms, 0i64, 253_402_300_799_999i64)
+    let days = t / 86_400_000
+    let rest = t - days * 86_400_000
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1i64 } else { 0i64 }
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_padded(mut out, year, 4)
+    out.push_byte(45)
+    push_padded(mut out, month, 2)
+    out.push_byte(45)
+    push_padded(mut out, day, 2)
+    out.push_byte(84)
+    push_padded(mut out, rest / 3_600_000, 2)
+    out.push_byte(58)
+    push_padded(mut out, rest / 60_000 % 60, 2)
+    out.push_byte(58)
+    push_padded(mut out, rest / 1000 % 60, 2)
+    out.push_byte(46)
+    push_padded(mut out, rest % 1000, 3)
+    out.push_byte(90)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn digits_at(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() { return .None }
+    let value: i64 = 0
+    for i in at..at + n {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_i64()
+    }
+    .Some(value)
+}
+
+/// Unix milliseconds of an xsd:dateTime such as `2026-03-04T05:06:07.5+01:00`.
+/// A time without a zone is read as UTC.
+priv fn parse_utc(s: str) -> Option<i64> {
+    let .Some(year) = digits_at(s, 0, 4) else { return .None }
+    let .Some(month) = digits_at(s, 5, 2) else { return .None }
+    let .Some(day) = digits_at(s, 8, 2) else { return .None }
+    let .Some(hour) = digits_at(s, 11, 2) else { return .None }
+    let .Some(minute) = digits_at(s, 14, 2) else { return .None }
+    let .Some(second) = digits_at(s, 17, 2) else { return .None }
+    if s.byte(4) != 45 || s.byte(7) != 45 || s.byte(10) != 84 || s.byte(13) != 58 || s.byte(16) != 58 {
+        return .None
+    }
+    let .Some(base) = unix_ms(year, month, day, hour, minute, second) else { return .None }
+    let at: u64 = 19
+    let millis: i64 = 0
+    if at < s.len() && s.byte(at) == 46 {
+        at = at + 1
+        let scale: i64 = 100
+        while at < s.len() && s.byte(at) >= 48 && s.byte(at) <= 57 {
+            millis = millis + (s.byte(at) - 48).to_i64() * scale
+            scale = scale / 10
+            at = at + 1
+        }
+    }
+    let shift: i64 = 0
+    if at < s.len() && (s.byte(at) == 43 || s.byte(at) == 45) {
+        let .Some(zone_hour) = digits_at(s, at + 1, 2) else { return .None }
+        let .Some(zone_minute) = digits_at(s, at + 4, 2) else { return .None }
+        let amount = (zone_hour * 60 + zone_minute) * 60_000
+        shift = if s.byte(at) == 43 { amount } else { 0i64 - amount }
+    }
+    .Some(base + millis - shift)
+}
+
+priv struct Url { priv scheme: str, priv host: str, priv port: str, priv rest: str }
+
+/// Splits an http or https URL. `host` keeps the brackets of an IPv6 address,
+/// `port` keeps its colon.
+priv fn split_url(url: str) -> Option<Url> {
+    let low = lower(url)
+    let start: u64 = if low.starts_with("http://") { 7 } else if low.starts_with("https://") { 8 } else { return .None }
+    let end = start
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == 47 || b == 63 || b == 35 { break }
+        if b <= 32 { return .None }
+        end = end + 1
+    }
+    let first = start
+    for i in start..end {
+        if url.byte(i) == 64 { first = i + 1 }
+    }
+    let colon = end
+    let bracket = false
+    for i in first..end {
+        let b = url.byte(i)
+        if b == 91 { bracket = true }
+        if b == 93 { bracket = false }
+        if b == 58 && !bracket { colon = i }
+    }
+    if colon == first { return .None }
+    .Some(Url {
+        scheme: low[0..start].clone(),
+        host: url[first..colon].clone(),
+        port: url[colon..end].clone(),
+        rest: url[end..url.len()].clone(),
+    })
+}
+
+/// The same service URL on another host. Cameras behind a port forward or with
+/// two network cards report addresses that the caller cannot reach.
+pub fn with_host(url: str, host: str) -> Option<str> {
+    let .Some(u) = split_url(url) else { return .None }
+    .Some("${u.scheme}$host${u.port}${u.rest}")
+}

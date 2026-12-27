@@ -1,0 +1,349 @@
+namespace onvif
+
+priv const NOW: i64 = 1_772_600_767_089
+
+priv fn text_of_bytes(b: [u8]) -> str {
+    try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => "not utf-8" }
+}
+
+priv fn envelope(body: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa5=\"http://www.w3.org/2005/08/addressing\"><SOAP-ENV:Body>$body</SOAP-ENV:Body></SOAP-ENV:Envelope>"
+}
+
+priv fn answer_of(body: str) -> Answer fails { Error } {
+    Answer.read(200, .None, std.bytes.of_str(envelope(body)))?
+}
+
+priv fn failure(status: u16, challenge: Option<str>, body: str) -> Option<Error> {
+    match try Answer.read(status, challenge, std.bytes.of_str(body)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a login carries the username token digest and the shifted time" {
+    let nonce: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let r = request(.DeviceInformation, .Some(Login {
+        user: "a<b",
+        password: "s3cret&pw",
+        nonce,
+        now_ms: NOW - 3_600_000,
+        offset_ms: 3_600_000,
+    }), "urn:uuid:1")
+    let body = text_of_bytes(r.body)
+    assert body.contains(">Jy+EFBNajURPLRwwGyse+aHAKqk=</wsse:Password>")
+    assert body.contains(">AQIDBAUGBwgJCgsMDQ4PEA==</wsse:Nonce>")
+    assert body.contains("<wsu:Created>2026-03-04T05:06:07.089Z</wsu:Created>")
+    assert body.contains("<wsse:Username>a&lt;b</wsse:Username>")
+    assert !body.contains("s3cret")
+    assert r.content_type == "application/soap+xml; charset=utf-8; action=\"http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation\""
+    assert parse_tree(r.body)?.nodes.len() > 8
+}
+
+test "every call is well formed and escapes what came from outside" {
+    let subscription = Subscription {
+        address: "http://192.0.2.10:80/onvif/sub?id=1&x=<2>",
+        parameters: [ReferenceParameter { namespace_uri: "urn:x\"y", name: "SubscriptionId", value: "<7>" }],
+        lifetime_ms: .None,
+    }
+    let calls: Vec<Call> = [
+        .SystemDateAndTime,
+        .DeviceInformation,
+        .Capabilities,
+        .Services,
+        .Profiles,
+        .StreamUri("a<\"&"),
+        .SnapshotUri("a<\"&"),
+        .ContinuousMove { profile: "p<", pan: -0.5, tilt: 7.0, zoom: 0.0, timeout_ms: 1500 },
+        .Stop("p<"),
+        .GotoHomePosition("p<"),
+        .GetPresets("p<"),
+        .GotoPreset { profile: "p<", preset: "</tptz:GotoPreset>" },
+        .Subscribe { ttl_s: 600 },
+        .Pull { subscription: copy_subscription(subscription), wait_s: 30, limit: 20 },
+        .Renew { subscription: copy_subscription(subscription), ttl_s: 600 },
+        .Unsubscribe(copy_subscription(subscription)),
+    ]
+    for c in move calls {
+        let r = request(c, .None, "urn:uuid:2")
+        let tree = parse_tree(r.body)?
+        assert soap_body(tree).is_some()
+        assert !text_of_bytes(r.body).contains("wsse:")
+    }
+    let pull = text_of_bytes(request(.Pull { subscription, wait_s: 30, limit: 20 }, .None, "urn:uuid:3").body)
+    assert pull.contains("<tev:Timeout>PT30S</tev:Timeout><tev:MessageLimit>20</tev:MessageLimit>")
+    assert pull.contains("<wsa:To s:mustUnderstand=\"1\">http://192.0.2.10:80/onvif/sub?id=1&amp;x=&lt;2&gt;</wsa:To>")
+    assert pull.contains("<p:SubscriptionId wsa:IsReferenceParameter=\"true\"")
+    let move_body = text_of_bytes(request(.ContinuousMove { profile: "p", pan: -0.5, tilt: 7.0, zoom: 0.0, timeout_ms: 1500 }, .None, "").body)
+    assert move_body.contains("<tt:PanTilt x=\"-0.500\" y=\"1.000\"/><tt:Zoom x=\"0.000\"/>")
+    assert move_body.contains("<tptz:Timeout>PT1.500S</tptz:Timeout>")
+}
+
+priv fn copy_subscription(s: Subscription) -> Subscription {
+    let parameters: Vec<ReferenceParameter> = Vec.new()
+    for p in s.parameters {
+        parameters.push(ReferenceParameter { namespace_uri: p.namespace_uri.clone(), name: p.name.clone(), value: p.value.clone() })
+    }
+    Subscription { address: s.address.clone(), parameters, lifetime_ms: s.lifetime_ms }
+}
+
+test "times convert both ways" {
+    assert utc_text(NOW) == "2026-03-04T05:06:07.089Z"
+    assert utc_text(0) == "1970-01-01T00:00:00.000Z"
+    assert utc_text(951_782_400_000) == "2000-02-29T00:00:00.000Z"
+    assert parse_utc("2026-03-04T05:06:07.089Z") == .Some(NOW)
+    assert parse_utc("2026-03-04T06:06:07.089+01:00") == .Some(NOW)
+    assert parse_utc("2026-03-04T05:06:07") == .Some(NOW - 89)
+    assert parse_utc("yesterday") == .None
+    assert clock_offset_ms(NOW + 5000, NOW) == 5000
+    let rng = std.rand.seeded(7)
+    for _ in 0..2000 {
+        let ms = rng.below(4_000_000_000_000).to_i64()
+        assert parse_utc(utc_text(ms)) == .Some(ms)
+    }
+}
+
+test "system time and device information" {
+    let a = answer_of("<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:DateTimeType>Manual</tt:DateTimeType><tt:UTCDateTime><tt:Time><tt:Hour>5</tt:Hour><tt:Minute>6</tt:Minute><tt:Second>7</tt:Second></tt:Time><tt:Date><tt:Year>2026</tt:Year><tt:Month>3</tt:Month><tt:Day>4</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>")?
+    assert a.system_time_ms()? == NOW - 89
+    let d = answer_of("<tds:GetDeviceInformationResponse><tds:Manufacturer>Example &amp; Co</tds:Manufacturer><tds:Model> C200 </tds:Model><tds:FirmwareVersion>1.3.9</tds:FirmwareVersion><tds:SerialNumber/></tds:GetDeviceInformationResponse>")?.device_information()?
+    assert d.manufacturer == .Some("Example & Co")
+    assert d.model == .Some("C200")
+    assert d.serial == .None
+    assert d.hardware_id == .None
+}
+
+test "service addresses from both calls" {
+    let a = answer_of("<tds:GetCapabilitiesResponse><tds:Capabilities><tt:Device><tt:XAddr>http://192.0.2.10/onvif/device_service</tt:XAddr></tt:Device><tt:Events><tt:XAddr>http://192.0.2.10/onvif/events</tt:XAddr></tt:Events><tt:Media><tt:XAddr>http://192.0.2.10/onvif/media</tt:XAddr></tt:Media><tt:PTZ><tt:XAddr>ftp://192.0.2.10/no</tt:XAddr></tt:PTZ></tds:Capabilities></tds:GetCapabilitiesResponse>")?.services()?
+    assert a.media == .Some("http://192.0.2.10/onvif/media")
+    assert a.events == .Some("http://192.0.2.10/onvif/events")
+    assert a.ptz == .None
+    let b = answer_of("<tds:GetServicesResponse><tds:Service><tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.10:2020/onvif/service</tds:XAddr></tds:Service><tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.10:2020/onvif/service</tds:XAddr></tds:Service></tds:GetServicesResponse>")?.services()?
+    assert b.ptz == .Some("http://192.0.2.10:2020/onvif/service")
+    assert b.events == b.ptz
+    assert b.media == .None
+    assert with_host("http://198.51.100.9:2020/onvif/service?a=1", "192.0.2.10") == .Some("http://192.0.2.10:2020/onvif/service?a=1")
+    assert with_host("http://user:pw@[2001:db8::1]/x", "192.0.2.10") == .Some("http://192.0.2.10/x")
+    assert with_host("rtsp://192.0.2.1/", "192.0.2.10") == .None
+}
+
+priv const PROFILES: str = "<trt:GetProfilesResponse><trt:Profiles fixed=\"true\" token=\"profile_1\"><tt:Name>mainStream</tt:Name><tt:VideoSourceConfiguration token=\"vsconf\"><tt:SourceToken>vs</tt:SourceToken></tt:VideoSourceConfiguration><tt:VideoEncoderConfiguration token=\"main\"><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>2560</tt:Width><tt:Height>1440</tt:Height></tt:Resolution><tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit><tt:BitrateLimit>4096</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration><tt:PTZConfiguration token=\"ptz\"/></trt:Profiles><trt:Profiles token=\"profile_2\"><tt:Name>subStream</tt:Name></trt:Profiles><trt:Profiles><tt:Name>no token</tt:Name></trt:Profiles></trt:GetProfilesResponse>"
+
+test "profiles, stream, snapshot and presets" {
+    let p = answer_of(PROFILES)?.profiles()?
+    assert p.len() == 2
+    assert p[0].token == "profile_1"
+    assert p[0].name == "mainStream"
+    assert p[0].codec == .Some("H264")
+    assert p[0].width == .Some(2560)
+    assert p[0].height == .Some(1440)
+    assert p[0].fps == .Some(25)
+    assert p[0].ptz
+    assert p[1].codec == .None
+    assert p[1].width == .None
+    assert !p[1].ptz
+    let s = answer_of("<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://192.0.2.10:554/stream1?a=1&amp;b=2</tt:Uri></trt:MediaUri></trt:GetStreamUriResponse>")?
+    assert s.stream_uri()? == "rtsp://192.0.2.10:554/stream1?a=1&b=2"
+    let j = answer_of("<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri><![CDATA[http://192.0.2.10/snap.jpg]]></tt:Uri></trt:MediaUri></trt:GetSnapshotUriResponse>")?
+    assert j.snapshot_uri()? == "http://192.0.2.10/snap.jpg"
+    let presets = answer_of("<tptz:GetPresetsResponse><tptz:Preset token=\"1\"><tt:Name>Gate</tt:Name></tptz:Preset><tptz:Preset token=\"2\"/></tptz:GetPresetsResponse>")?.presets()?
+    assert presets.len() == 2
+    assert presets[0].name == "Gate"
+    assert presets[1].name == "2"
+}
+
+test "namespaces decide, prefixes do not" {
+    let body = "<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\"><e:Body><GetStreamUriResponse xmlns=\"http://www.onvif.org/ver10/media/wsdl\"><MediaUri><q:Uri xmlns:q=\"http://www.onvif.org/ver10/schema\">rtsp://192.0.2.10/live</q:Uri></MediaUri></GetStreamUriResponse></e:Body></e:Envelope>"
+    assert Answer.read(200, .None, std.bytes.of_str(body))?.stream_uri()? == "rtsp://192.0.2.10/live"
+    let other = body.replace("http://www.onvif.org/ver10/schema", "urn:other")
+    let result = try Answer.read(200, .None, std.bytes.of_str(other))?.stream_uri()
+    assert result.is_err()
+}
+
+priv fn fault(sub: str, reason: str) -> str {
+    envelope("<SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>$sub</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code><SOAP-ENV:Reason><SOAP-ENV:Text xml:lang=\"en\">$reason</SOAP-ENV:Text></SOAP-ENV:Reason></SOAP-ENV:Fault>")
+}
+
+test "faults and HTTP errors are typed" {
+    assert failure(400, .None, fault("ter:NotAuthorized", "Sender not Authorized"))
+        == .Some(.NotAuthorized { reason: "Sender not Authorized" })
+    assert failure(500, .None, fault("ter:ActionNotSupported", "Optional Action Not Implemented"))
+        == .Some(.Fault { kind: .NotSupported, reason: "Optional Action Not Implemented" })
+    assert failure(200, .None, fault("ter:NoProfile", "No such profile"))
+        == .Some(.Fault { kind: .NotFound, reason: "No such profile" })
+    assert failure(500, .None, fault("ter:MaxPullPoints", "")) is .Some(.Fault { kind: .Busy, .. })
+    assert failure(401, .Some("Digest realm=\"cam\", nonce=\"abc\""), "")
+        == .Some(.HttpAuthRequired { challenge: "Digest realm=\"cam\", nonce=\"abc\"" })
+    assert failure(401, .None, "<html>401</html>") == .Some(.NotAuthorized { reason: "HTTP 401" })
+    assert failure(404, .None, "not found") == .Some(.HttpStatus { status: 404 })
+    assert failure(200, .None, "<a></b>") == .Some(.Malformed)
+    assert failure(200, .None, "<a/>") == .Some(.NotSoap)
+    assert failure(200, .None, "") == .Some(.Malformed)
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200 { deep.push_str("<a>") }
+    assert failure(200, .None, text_of_bytes(deep.view_of())) == .Some(.TooLarge)
+    let big = std.bytes.Bytes.new()
+    big.push_str("<a>")
+    while big.len() <= MAX_ANSWER_BYTES { big.push_str("                                ") }
+    assert failure(200, .None, text_of_bytes(big.view_of())) == .Some(.TooLarge)
+}
+
+test "a subscription and its renewal" {
+    let s = answer_of("<tev:CreatePullPointSubscriptionResponse><tev:SubscriptionReference><wsa5:Address>http://192.0.2.10:2020/event-0_2020</wsa5:Address><wsa5:ReferenceParameters><d:SubscriptionId xmlns:d=\"http://www.example.com/event\">12</d:SubscriptionId></wsa5:ReferenceParameters></tev:SubscriptionReference><wsnt:CurrentTime>2026-03-04T05:06:07Z</wsnt:CurrentTime><wsnt:TerminationTime>2026-03-04T05:16:07Z</wsnt:TerminationTime></tev:CreatePullPointSubscriptionResponse>")?.subscription()?
+    assert s.address == "http://192.0.2.10:2020/event-0_2020"
+    assert s.lifetime_ms == .Some(600_000)
+    assert s.parameters.len() == 1
+    assert s.parameters[0].name == "SubscriptionId"
+    assert s.parameters[0].namespace_uri == "http://www.example.com/event"
+    assert s.parameters[0].value == "12"
+    let renewed = answer_of("<wsnt:RenewResponse><wsnt:TerminationTime>2026-03-04T05:16:07Z</wsnt:TerminationTime></wsnt:RenewResponse>")?
+    assert renewed.renewed_lifetime_ms()? == .None
+}
+
+priv fn message(topic: str, operation: str, source: str, data: str) -> str {
+    "<wsnt:NotificationMessage><wsnt:Topic Dialect=\"http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet\">$topic</wsnt:Topic><wsnt:Message><tt:Message UtcTime=\"2026-03-04T05:06:07Z\" PropertyOperation=\"$operation\"><tt:Source>$source</tt:Source><tt:Data>$data</tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>"
+}
+
+priv fn item(name: str, value: str) -> str { "<tt:SimpleItem Name=\"$name\" Value=\"$value\"/>" }
+
+/// The meanings of one message as short text.
+priv fn meaning(topic: str, operation: str, data: str) -> str fails { Error } {
+    let source = item("VideoSourceConfigurationToken", "vsconf")
+    let a = answer_of("<tev:PullMessagesResponse><tev:CurrentTime>2026-03-04T05:06:08Z</tev:CurrentTime>${message(topic, operation, source, data)}</tev:PullMessagesResponse>")?
+    let list = a.notifications()?
+    assert list.len() == 1
+    let out: str = ""
+    for e in list[0].events() {
+        let word: str = match e {
+            .State { signal, active } => "$signal=$active",
+            .DoorbellPressed => "pressed",
+            .Other { .. } => "other",
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+test "Reolink topics" {
+    let on = item("State", "true")
+    assert meaning("tns1:RuleEngine/MyRuleDetector/PeopleDetect", "Changed", on)? == "Signal.Person=true"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/VehicleDetect", "Changed", on)? == "Signal.Vehicle=true"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/DogCatDetect", "Changed", item("State", "false"))? == "Signal.Animal=false"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/Package", "Changed", on)? == "Signal.Package=true"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/FaceDetect", "Changed", on)? == "other"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/Visitor", "Changed", on)? == "pressed"
+    assert meaning("tns1:RuleEngine/MyRuleDetector/Visitor", "Changed", item("State", "false"))? == ""
+    assert meaning("tns1:RuleEngine/MyRuleDetector/Visitor", "Initialized", on)? == ""
+    assert meaning("tns1:VideoSource/MotionAlarm", "Initialized", item("State", "false"))? == "Signal.Motion=false"
+}
+
+test "Tapo, Hikvision, Dahua and Axis topics" {
+    assert meaning("tns1:RuleEngine/CellMotionDetector/Motion", "Changed", item("IsMotion", "true"))? == "Signal.Motion=true"
+    assert meaning("tns1:RuleEngine/PeopleDetector/People", "Changed", item("IsPeople", "true"))? == "Signal.Person=true"
+    assert meaning("tns1:RuleEngine/TPSmartEventDetector/TPSmartEvent", "Changed", "${item("IsVehicle", "true")}${item("IsPet", "false")}")?
+        == "Signal.Vehicle=true Signal.Animal=false"
+    assert meaning("tns1:RuleEngine/FieldDetector/ObjectsInside", "Changed", item("IsInside", "1"))? == "Signal.Motion=true"
+    assert meaning("tns1:RuleEngine/LineDetector/Crossed", "Changed", item("ObjectId", "4"))? == "other"
+    assert meaning("tns1:RuleEngine/TamperDetector/Tamper", "Changed", item("IsTamper", "true"))? == "other"
+    assert meaning("tns1:Device/Trigger/DigitalInput", "Changed", item("LogicalState", "true"))? == "pressed"
+    assert meaning("tns1:RuleEngine/CellMotionDetector/Motion", "Deleted", item("IsMotion", "true"))? == "Signal.Motion=false"
+    assert meaning("tnsaxis:CameraApplicationPlatform/VMD/Camera1Profile1", "Changed", item("active", "1"))? == "Signal.Motion=true"
+    assert meaning("tnsaxis:CameraApplicationPlatform/ObjectAnalytics/Device1Scenario1", "Changed", item("active", "0"))?
+        == "Signal.Motion=false"
+    assert meaning("tns1:Device/tnsaxis:IO/VirtualInput", "Changed", item("active", "1"))? == "other"
+    assert meaning("tns1:RuleEngine/CellMotionDetector/Motion", "Changed", item("IsMotion", "maybe"))? == "other"
+}
+
+test "an empty pull is an empty list" {
+    let a = answer_of("<tev:PullMessagesResponse><tev:CurrentTime>2026-03-04T05:06:08Z</tev:CurrentTime></tev:PullMessagesResponse>")?
+    assert a.notifications()?.is_empty()
+    let wrong = try a.profiles()
+    assert wrong.is_err()
+}
+
+priv const MATCH: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><SOAP-ENV:Body><d:ProbeMatches><d:ProbeMatch><wsa:EndpointReference><wsa:Address>urn:uuid:00000000-0000-1000-8000-000000000001</wsa:Address></wsa:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types><d:Scopes>onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/name/Front%20Door onvif://www.onvif.org/hardware/C200 onvif://www.onvif.org/manufacturer/Example</d:Scopes><d:XAddrs>http://[2001:db8::7]/onvif/device_service http://192.0.2.10:2020/onvif/device_service</d:XAddrs></d:ProbeMatch></d:ProbeMatches></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+
+test "discovery" {
+    let p = probe("uuid:1234")
+    assert parse_tree(p)?.nodes.len() == 8
+    assert text_of_bytes(p).contains("<d:Types>dn:NetworkVideoTransmitter</d:Types>")
+    let found = probe_matches(std.bytes.of_str(MATCH), "192.0.2.10")?
+    assert found.len() == 1
+    assert found[0].url == "http://192.0.2.10:2020/onvif/device_service"
+    assert found[0].address == "192.0.2.10"
+    assert found[0].endpoint == "urn:uuid:00000000-0000-1000-8000-000000000001"
+    assert found[0].name == .Some("Front Door")
+    assert found[0].hardware == .Some("C200")
+    assert found[0].manufacturer == .Some("Example")
+    assert found[0].model == .None
+    assert found[0].xaddrs.len() == 2
+    // A reply from another address than any listed one keeps port and path.
+    let moved = probe_matches(std.bytes.of_str(MATCH), "192.0.2.77")?
+    assert moved[0].url == "http://192.0.2.77:2020/onvif/device_service"
+    let bad = try probe_matches(std.bytes.of_str(MATCH), "camera.example")
+    assert bad.is_err()
+}
+
+priv fn read_everything(body: [u8], status: u16) -> u64 {
+    let used: u64 = 0
+    if (try probe_matches(body, "192.0.2.10")).is_ok() { used = used + 1 }
+    let parsed = try Answer.read(status, .None, body)
+    let .Ok(a) = move parsed else { return used }
+    if (try a.device_information()).is_ok() { used = used + 1 }
+    if (try a.system_time_ms()).is_ok() { used = used + 1 }
+    if (try a.services()).is_ok() { used = used + 1 }
+    if (try a.profiles()).is_ok() { used = used + 1 }
+    if (try a.stream_uri()).is_ok() { used = used + 1 }
+    if (try a.snapshot_uri()).is_ok() { used = used + 1 }
+    if (try a.presets()).is_ok() { used = used + 1 }
+    if (try a.subscription()).is_ok() { used = used + 1 }
+    if (try a.renewed_lifetime_ms()).is_ok() { used = used + 1 }
+    let list = try a.notifications()
+    if list is .Ok(messages) {
+        used = used + 1
+        for m in messages { used = used + m.events().len() }
+    }
+    used
+}
+
+test "damaged answers never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let source = item("State", "true")
+    let samples: Vec<str> = [
+        MATCH.clone(),
+        envelope(PROFILES),
+        envelope("<tev:PullMessagesResponse>${message("tns1:A/Visitor", "Changed", source, source)}</tev:PullMessagesResponse>"),
+        fault("ter:NotAuthorized", "no"),
+    ]
+    let pieces: Vec<str> = ["<", ">", "/", "&", "\"", "=", ":", " ", "xmlns", "<a>", "</a>", "é", "%", "<![CDATA[", "-->", "]", "?"]
+    assert read_everything(std.bytes.of_str(MATCH), 200) > 0
+    assert read_everything([], 200) == 0
+    let decoded = 0u64
+    let unreadable = 0u64
+    for _ in 0..600 {
+        let data = std.bytes.of_str(samples[rng.below(samples.len())])
+        for _ in 0..1 + rng.below(8) {
+            let at = rng.below(data.len())
+            match rng.below(4) {
+                0 => data[at] = rng.below(256).to_u8(),
+                1 => data.truncate(at + 1),
+                2 => {
+                    let piece = std.bytes.of_str(pieces[rng.below(pieces.len())])
+                    let next = data.slice(0, at)
+                    for b in piece { next.push(b) }
+                    for i in at..data.len() { next.push(data[i]) }
+                    data = next
+                },
+                _ => {
+                    let next = data.slice(0, at)
+                    for i in std.num.min(at + 1 + rng.below(20), data.len())..data.len() { next.push(data[i]) }
+                    if !next.is_empty() { data = next }
+                },
+            }
+        }
+        if read_everything(data, if rng.below(3) == 0 { 500 } else { 200 }) > 0 { decoded += 1 }
+        else { unreadable += 1 }
+    }
+    assert decoded > 0 && unreadable > 0
+}

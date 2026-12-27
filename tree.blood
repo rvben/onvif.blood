@@ -1,0 +1,202 @@
+namespace onvif
+
+priv const MAX_NODES: u64 = 8192
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_BINDINGS: u64 = 512
+priv const MAX_ATTRS: u64 = 64
+
+priv const NS_SOAP12: str = "http://www.w3.org/2003/05/soap-envelope"
+priv const NS_SOAP11: str = "http://schemas.xmlsoap.org/soap/envelope/"
+priv const NS_DEVICE: str = "http://www.onvif.org/ver10/device/wsdl"
+priv const NS_MEDIA: str = "http://www.onvif.org/ver10/media/wsdl"
+priv const NS_SCHEMA: str = "http://www.onvif.org/ver10/schema"
+priv const NS_PTZ: str = "http://www.onvif.org/ver20/ptz/wsdl"
+priv const NS_EVENTS: str = "http://www.onvif.org/ver10/events/wsdl"
+priv const NS_WSNT: str = "http://docs.oasis-open.org/wsn/b-2"
+priv const NS_WSA: str = "http://www.w3.org/2005/08/addressing"
+priv const NS_WSA_2004: str = "http://schemas.xmlsoap.org/ws/2004/08/addressing"
+priv const NS_DISCOVERY: str = "http://schemas.xmlsoap.org/ws/2005/04/discovery"
+
+priv struct Attr { priv name: str, priv value: str }
+
+priv struct Node {
+    priv ns: str
+    priv local: str
+    /// Index one past the last descendant.
+    priv end: u64
+    priv text: str
+    priv attrs: Vec<Attr>
+}
+
+/// A parsed document: elements in document order.
+priv struct Tree { priv nodes: Vec<Node> }
+
+priv struct Binding { priv prefix: str, priv uri: str, priv depth: u64 }
+
+priv fn utf8_copy(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .Malformed }
+}
+
+priv fn resolve(bindings: Vec<Binding>, prefix: str) -> str {
+    let i = bindings.len()
+    while i > 0 {
+        i = i - 1
+        if bindings[i].prefix == prefix { return bindings[i].uri.clone() }
+    }
+    ""
+}
+
+priv fn parse_tree(body: [u8]) -> Tree fails { Error } {
+    if body.len() > MAX_ANSWER_BYTES { fail .TooLarge }
+    // Every later cut of this text is then a cut of valid UTF-8.
+    if !std.bytes.is_valid_utf8(body) { fail .Malformed }
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: MAX_ANSWER_BYTES,
+        max_attributes: MAX_ATTRS,
+        max_buffer_bytes: 0,
+        reject_duplicate_attrs: true,
+    })
+    scanner.push(body)
+    scanner.finish()
+    let nodes: Vec<Node> = Vec.new()
+    let open: Vec<u64> = Vec.new()
+    let bindings: Vec<Binding> = Vec.new()
+    let roots: u64 = 0
+    while true {
+        let step = try { scanner.next()? } catch {
+            xml.Error.TooLarge { .. } => fail .TooLarge,
+            xml.Error.TooManyAttributes => fail .TooLarge,
+            _ => fail .Malformed,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if nodes.len() >= MAX_NODES || open.len() >= MAX_DEPTH { fail .TooLarge }
+                        if open.is_empty() {
+                            roots = roots + 1
+                            if roots > 1 { fail .Malformed }
+                        }
+                        let depth = open.len()
+                        let attrs: Vec<Attr> = Vec.new()
+                        let it = token.attrs(scanner.buffer())
+                        while it.next(scanner.buffer()) is .Some(a) {
+                            let prefix = utf8_copy(a.prefix(scanner.buffer()))?
+                            let local = utf8_copy(a.local(scanner.buffer()))?
+                            let value = a.value(scanner.buffer())
+                            if prefix == "xmlns" || (prefix == "" && local == "xmlns") {
+                                if bindings.len() >= MAX_BINDINGS { fail .TooLarge }
+                                let declared = if prefix == "xmlns" { local } else { "" }
+                                bindings.push(Binding { prefix: declared, uri: value, depth })
+                            } else {
+                                attrs.push(Attr { name: local, value })
+                            }
+                        }
+                        let prefix = utf8_copy(token.prefix(scanner.buffer()))?
+                        let local = utf8_copy(token.local(scanner.buffer()))?
+                        let ns = resolve(bindings, prefix)
+                        let index = nodes.len()
+                        nodes.push(Node { ns, local, end: index + 1, text: "", attrs })
+                        if token.kind is .StartTag {
+                            open.push(index)
+                        } else {
+                            drop_bindings(mut bindings, depth)
+                        }
+                    },
+                    .EndTag => {
+                        if open.is_empty() { fail .Malformed }
+                        let index = open[open.len() - 1]
+                        open.truncate(open.len() - 1)
+                        let local = utf8_copy(token.local(scanner.buffer()))?
+                        if nodes[index].local != local { fail .Malformed }
+                        nodes[index].end = nodes.len()
+                        drop_bindings(mut bindings, open.len())
+                    },
+                    .Text => {
+                        if !open.is_empty() {
+                            let index = open[open.len() - 1]
+                            let piece = xml.decode(token.content(scanner.buffer()))
+                            nodes[index].text.push(piece)
+                        }
+                    },
+                    .Cdata => {
+                        if !open.is_empty() {
+                            let index = open[open.len() - 1]
+                            let piece = utf8_copy(token.content(scanner.buffer()))?
+                            nodes[index].text.push(piece)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    if !open.is_empty() || nodes.is_empty() { fail .Malformed }
+    Tree { nodes }
+}
+
+priv fn drop_bindings(mut bindings: Vec<Binding>, depth: u64) {
+    while !bindings.is_empty() && bindings[bindings.len() - 1].depth >= depth {
+        bindings.truncate(bindings.len() - 1)
+    }
+}
+
+priv fn is_element(t: Tree, n: u64, ns: str, local: str) -> bool {
+    t.nodes[n].local == local && t.nodes[n].ns == ns
+}
+
+priv fn children_of(t: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i = n + 1
+    while i < t.nodes[n].end {
+        out.push(i)
+        i = t.nodes[i].end
+    }
+    out
+}
+
+priv fn named_children(t: Tree, n: u64, ns: str, local: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i = n + 1
+    while i < t.nodes[n].end {
+        if is_element(t, i, ns, local) { out.push(i) }
+        i = t.nodes[i].end
+    }
+    out
+}
+
+priv fn child_of(t: Tree, n: u64, ns: str, local: str) -> Option<u64> {
+    let i = n + 1
+    while i < t.nodes[n].end {
+        if is_element(t, i, ns, local) { return .Some(i) }
+        i = t.nodes[i].end
+    }
+    .None
+}
+
+priv fn find_element(t: Tree, n: u64, ns: str, local: str) -> Option<u64> {
+    for i in n..t.nodes[n].end {
+        if is_element(t, i, ns, local) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn text_of(t: Tree, n: u64) -> str {
+    t.nodes[n].text.trim().clone()
+}
+
+/// The trimmed text of a child, absent when the child is missing or empty.
+priv fn field_of(t: Tree, n: u64, ns: str, local: str) -> Option<str> {
+    let .Some(c) = child_of(t, n, ns, local) else { return .None }
+    let text = text_of(t, c)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn attr_of(t: Tree, n: u64, name: str) -> Option<str> {
+    for a in t.nodes[n].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}

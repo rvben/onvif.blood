@@ -1,0 +1,13 @@
+namespace interop
+
+fn main() needs { std.sys.Stdio } fails { onvif.Error, std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(4096)?
+    if input.len() == 0 {
+        let call = onvif.request(.StreamUri("porch & yard"), .None, "")
+        std.sys.Stdio.write_out(std.enc.hex_str(call.body))?
+        return
+    }
+    let answer = onvif.Answer.read(200, .None, input)?
+    let uri = answer.stream_uri()?
+    std.sys.Stdio.write_out(uri)?
+}

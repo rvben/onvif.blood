@@ -1,0 +1,44 @@
+# onvif
+
+Build and parse ONVIF camera messages in Blood.
+
+## Install
+
+```sh
+blood pkg add github:rvben/onvif.blood@v0.1.0 --name onvif
+```
+
+This workspace uses Blood 0.0.23.
+
+## Usage
+
+Use `probe` and `probe_matches` for WS-Discovery. For a known device, choose a
+`Call` and build a SOAP request with `request`. Send it over your own HTTP
+transport. Pass the status, optional authentication challenge and response body
+to `Answer.read`. Read profiles, stream and snapshot URIs, PTZ presets or event
+notifications from the result. The parser limits a response to 1 MiB.
+
+The example parses a GetStreamUri response offline. See [the message
+tests](onvif_tests.blood) for discovery, camera clock offsets, PTZ and event
+subscriptions. The caller chooses endpoints, validates returned URLs, supplies
+time and nonces, and owns transport security. This package depends on Blood’s XML
+package. Camera firmware varies. Test against the devices you intend to use.
+
+Run [the example](example/main.blood) with `make example`. Expected output
+
+```text
+rtsp://192.0.2.10/live
+```
+
+## Checks
+
+`make check` runs type checking, lint, tests and the example. `make outside`
+checks the current commit in a separate project. After a release, `make installed`
+installs the tagged dependency in an empty package cache and checks its output.
+
+`make interop` uses Python 3’s XML library to check a GetStreamUri request
+and generate a response with independent namespace prefixes. It runs offline.
+
+## License
+
+[MIT](LICENSE).

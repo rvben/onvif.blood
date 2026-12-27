@@ -1,0 +1,271 @@
+namespace onvif
+
+/// The login of a WS-Security UsernameToken. `nonce` must be fresh random bytes
+/// for every request.
+pub struct Login {
+    pub user: str
+    pub password: str
+    pub nonce: [u8; 16]
+    /// The caller's clock in Unix milliseconds.
+    pub now_ms: i64
+    /// Camera clock minus caller clock, from `clock_offset_ms`.
+    pub offset_ms: i64 = 0
+}
+
+/// How far the camera clock is ahead of the caller's.
+pub fn clock_offset_ms(camera_ms: i64, now_ms: i64) -> i64 {
+    let limit: i64 = 4_000_000_000_000
+    std.num.clamp(camera_ms, 0i64 - limit, limit) - std.num.clamp(now_ms, 0i64 - limit, limit)
+}
+
+/// An HTTP POST for the caller to send. The URL is the service that the call
+/// belongs to.
+pub struct Request {
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+/// A header that a camera asks to have echoed on calls to a subscription.
+pub struct ReferenceParameter {
+    pub namespace_uri: str
+    pub name: str
+    pub value: str
+}
+
+/// An event subscription on a camera.
+pub struct Subscription {
+    /// Where PullMessages, Renew and Unsubscribe go.
+    pub address: str
+    pub parameters: Vec<ReferenceParameter>
+    /// How long the camera keeps it, when the camera says.
+    pub lifetime_ms: Option<u64>
+}
+
+/// One ONVIF operation.
+pub enum Call {
+    /// Device service. Cameras answer it without a login.
+    SystemDateAndTime,
+    /// Device service.
+    DeviceInformation,
+    /// Device service: the addresses of the other services.
+    Capabilities,
+    /// Device service: the newer form of `Capabilities`.
+    Services,
+    /// Media service.
+    Profiles,
+    /// Media service: the RTSP address of a profile.
+    StreamUri(str),
+    /// Media service: the JPEG address of a profile.
+    SnapshotUri(str),
+    /// PTZ service: speeds from -1 to 1. The camera stops after `timeout_ms`.
+    ContinuousMove { profile: str, pan: f64, tilt: f64, zoom: f64, timeout_ms: u64 },
+    /// PTZ service.
+    Stop(str),
+    /// PTZ service.
+    GotoHomePosition(str),
+    /// PTZ service.
+    GetPresets(str),
+    /// PTZ service.
+    GotoPreset { profile: str, preset: str },
+    /// Event service.
+    Subscribe { ttl_s: u32 },
+    /// The subscription's address: waits for up to `wait_s` seconds.
+    Pull { subscription: Subscription, wait_s: u32, limit: u32 },
+    /// The subscription's address.
+    Renew { subscription: Subscription, ttl_s: u32 },
+    /// The subscription's address.
+    Unsubscribe(Subscription),
+}
+
+priv fn Call.action(c: Call) -> str {
+    match c {
+        .SystemDateAndTime => "http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime",
+        .DeviceInformation => "http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation",
+        .Capabilities => "http://www.onvif.org/ver10/device/wsdl/GetCapabilities",
+        .Services => "http://www.onvif.org/ver10/device/wsdl/GetServices",
+        .Profiles => "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
+        .StreamUri(_) => "http://www.onvif.org/ver10/media/wsdl/GetStreamUri",
+        .SnapshotUri(_) => "http://www.onvif.org/ver10/media/wsdl/GetSnapshotUri",
+        .ContinuousMove { .. } => "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
+        .Stop(_) => "http://www.onvif.org/ver20/ptz/wsdl/Stop",
+        .GotoHomePosition(_) => "http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition",
+        .GetPresets(_) => "http://www.onvif.org/ver20/ptz/wsdl/GetPresets",
+        .GotoPreset { .. } => "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+        .Subscribe { .. } => "http://www.onvif.org/ver10/events/wsdl/EventPortType/CreatePullPointSubscriptionRequest",
+        .Pull { .. } => "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesRequest",
+        .Renew { .. } => "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest",
+        .Unsubscribe(_) => "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest",
+    }
+}
+
+priv fn element(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(60)
+    out.push_str(name)
+    out.push_byte(62)
+    xml.escape_text(mut out, value)
+    out.push_str("</")
+    out.push_str(name)
+    out.push_byte(62)
+}
+
+/// A speed from -1 to 1 with three decimals. A NaN is no movement.
+priv fn push_speed(mut out: std.bytes.Bytes, speed: f64) {
+    let scaled = speed * 1000.0
+    let limited = if scaled > 1000.0 { 1000.0 } else if scaled < -1000.0 { -1000.0 } else { scaled }
+    let value = limited.to_i64()
+    if value < 0 { out.push_byte(45) }
+    let size = if value < 0 { 0i64 - value } else { value }
+    out.push_i64(size / 1000)
+    out.push_byte(46)
+    push_padded(mut out, size % 1000, 3)
+}
+
+priv fn push_seconds(mut out: std.bytes.Bytes, name: str, seconds: u32) {
+    out.push_byte(60)
+    out.push_str(name)
+    out.push_str(">PT")
+    out.push_u64(seconds.to_u64())
+    out.push_str("S</")
+    out.push_str(name)
+    out.push_byte(62)
+}
+
+priv fn push_body(mut out: std.bytes.Bytes, call: Call) {
+    match call {
+        .SystemDateAndTime => out.push_str("<tds:GetSystemDateAndTime/>"),
+        .DeviceInformation => out.push_str("<tds:GetDeviceInformation/>"),
+        .Capabilities => out.push_str("<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>"),
+        .Services => out.push_str("<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>"),
+        .Profiles => out.push_str("<trt:GetProfiles/>"),
+        .StreamUri(profile) => {
+            out.push_str("<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>")
+            element(mut out, "trt:ProfileToken", profile)
+            out.push_str("</trt:GetStreamUri>")
+        },
+        .SnapshotUri(profile) => {
+            out.push_str("<trt:GetSnapshotUri>")
+            element(mut out, "trt:ProfileToken", profile)
+            out.push_str("</trt:GetSnapshotUri>")
+        },
+        .ContinuousMove { profile, pan, tilt, zoom, timeout_ms } => {
+            out.push_str("<tptz:ContinuousMove>")
+            element(mut out, "tptz:ProfileToken", profile)
+            out.push_str("<tptz:Velocity><tt:PanTilt x=\"")
+            push_speed(mut out, pan)
+            out.push_str("\" y=\"")
+            push_speed(mut out, tilt)
+            out.push_str("\"/><tt:Zoom x=\"")
+            push_speed(mut out, zoom)
+            out.push_str("\"/></tptz:Velocity><tptz:Timeout>PT")
+            let limited = std.num.clamp(timeout_ms, 100u64, 60_000u64)
+            out.push_u64(limited / 1000)
+            out.push_byte(46)
+            push_padded(mut out, (limited % 1000).to_i64(), 3)
+            out.push_str("S</tptz:Timeout></tptz:ContinuousMove>")
+        },
+        .Stop(profile) => {
+            out.push_str("<tptz:Stop>")
+            element(mut out, "tptz:ProfileToken", profile)
+            out.push_str("<tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>")
+        },
+        .GotoHomePosition(profile) => {
+            out.push_str("<tptz:GotoHomePosition>")
+            element(mut out, "tptz:ProfileToken", profile)
+            out.push_str("</tptz:GotoHomePosition>")
+        },
+        .GetPresets(profile) => {
+            out.push_str("<tptz:GetPresets>")
+            element(mut out, "tptz:ProfileToken", profile)
+            out.push_str("</tptz:GetPresets>")
+        },
+        .GotoPreset { profile, preset } => {
+            out.push_str("<tptz:GotoPreset>")
+            element(mut out, "tptz:ProfileToken", profile)
+            element(mut out, "tptz:PresetToken", preset)
+            out.push_str("</tptz:GotoPreset>")
+        },
+        .Subscribe { ttl_s } => {
+            out.push_str("<tev:CreatePullPointSubscription>")
+            push_seconds(mut out, "tev:InitialTerminationTime", ttl_s)
+            out.push_str("</tev:CreatePullPointSubscription>")
+        },
+        .Pull { subscription: _, wait_s, limit } => {
+            out.push_str("<tev:PullMessages>")
+            push_seconds(mut out, "tev:Timeout", wait_s)
+            out.push_str("<tev:MessageLimit>")
+            out.push_u64(limit.to_u64())
+            out.push_str("</tev:MessageLimit></tev:PullMessages>")
+        },
+        .Renew { subscription: _, ttl_s } => {
+            out.push_str("<wsnt:Renew>")
+            push_seconds(mut out, "wsnt:TerminationTime", ttl_s)
+            out.push_str("</wsnt:Renew>")
+        },
+        .Unsubscribe(_) => out.push_str("<wsnt:Unsubscribe/>"),
+    }
+}
+
+priv fn push_security(mut out: std.bytes.Bytes, login: Login) {
+    let shifted = std.num.clamp(login.now_ms, 0i64, 253_402_300_799_999i64)
+        + std.num.clamp(login.offset_ms, -253_402_300_799_999i64, 253_402_300_799_999i64)
+    let created = utc_text(shifted)
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(login.nonce)
+    input.push_str(created)
+    input.push_str(login.password)
+    let digest = std.crypto.sha1(input.view_of())
+    out.push_str("<wsse:Security s:mustUnderstand=\"1\" xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><wsse:UsernameToken>")
+    element(mut out, "wsse:Username", login.user)
+    out.push_str("<wsse:Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">")
+    out.push_str(std.enc.base64_str(digest, std.enc.Base64.Standard))
+    out.push_str("</wsse:Password><wsse:Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">")
+    out.push_str(std.enc.base64_str(login.nonce, std.enc.Base64.Standard))
+    out.push_str("</wsse:Nonce>")
+    element(mut out, "wsu:Created", created)
+    out.push_str("</wsse:UsernameToken></wsse:Security>")
+}
+
+priv fn push_addressing(mut out: std.bytes.Bytes, subscription: Subscription, action: str, message_id: str) {
+    out.push_str("<wsa:Action s:mustUnderstand=\"1\">")
+    out.push_str(action)
+    out.push_str("</wsa:Action>")
+    element(mut out, "wsa:MessageID", message_id)
+    out.push_str("<wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">")
+    xml.escape_text(mut out, subscription.address)
+    out.push_str("</wsa:To>")
+    for p in subscription.parameters {
+        // The name came from a parsed element, so it is a valid XML name.
+        out.push_str("<p:")
+        out.push_str(p.name)
+        out.push_str(" wsa:IsReferenceParameter=\"true\" xmlns:p=\"")
+        xml.escape_attr(mut out, p.namespace_uri)
+        out.push_str("\">")
+        xml.escape_text(mut out, p.value)
+        out.push_str("</p:")
+        out.push_str(p.name)
+        out.push_byte(62)
+    }
+}
+
+/// The request for a call. `login` is absent for anonymous calls and for
+/// cameras that use HTTP authentication. `message_id` is a fresh `urn:uuid:`
+/// name; only calls on a subscription send it.
+pub fn request(call: Call, login: Option<Login>, message_id: str) -> Request {
+    let action = call.action()
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\"><s:Header>")
+    if login is .Some(l) { push_security(mut out, l) }
+    match call {
+        .Pull { subscription, .. } => push_addressing(mut out, subscription, action, message_id),
+        .Renew { subscription, .. } => push_addressing(mut out, subscription, action, message_id),
+        .Unsubscribe(subscription) => push_addressing(mut out, subscription, action, message_id),
+        _ => {},
+    }
+    out.push_str("</s:Header><s:Body>")
+    push_body(mut out, call)
+    out.push_str("</s:Body></s:Envelope>")
+    Request {
+        content_type: "application/soap+xml; charset=utf-8; action=\"$action\"",
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}

@@ -1,0 +1,93 @@
+namespace onvif
+
+/// What GetDeviceInformation reports. A field is absent when the camera leaves
+/// it out or empty.
+pub struct DeviceInformation {
+    pub manufacturer: Option<str>
+    pub model: Option<str>
+    pub firmware: Option<str>
+    pub serial: Option<str>
+    pub hardware_id: Option<str>
+}
+
+/// Service addresses of a camera, from GetCapabilities or GetServices.
+pub struct Services {
+    pub media: Option<str>
+    pub ptz: Option<str>
+    pub events: Option<str>
+}
+
+/// The answer to `Call.DeviceInformation`.
+pub fn Answer.device_information(a: Answer) -> DeviceInformation fails { Error } {
+    let r = response_of(a, NS_DEVICE, "GetDeviceInformationResponse")?
+    DeviceInformation {
+        manufacturer: field_of(a.tree, r, NS_DEVICE, "Manufacturer"),
+        model: field_of(a.tree, r, NS_DEVICE, "Model"),
+        firmware: field_of(a.tree, r, NS_DEVICE, "FirmwareVersion"),
+        serial: field_of(a.tree, r, NS_DEVICE, "SerialNumber"),
+        hardware_id: field_of(a.tree, r, NS_DEVICE, "HardwareId"),
+    }
+}
+
+priv fn number_child(tree: Tree, n: u64, name: str) -> i64 fails { Error } {
+    let .Some(text) = field_of(tree, n, NS_SCHEMA, name) else { fail .Missing { what: name.clone() } }
+    try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => fail .Missing { what: name.clone() },
+        std.Overflow => fail .Missing { what: name.clone() },
+    }
+}
+
+/// The camera's UTC clock in Unix milliseconds, from `Call.SystemDateAndTime`.
+pub fn Answer.system_time_ms(a: Answer) -> i64 fails { Error } {
+    let r = response_of(a, NS_DEVICE, "GetSystemDateAndTimeResponse")?
+    let .Some(utc) = find_element(a.tree, r, NS_SCHEMA, "UTCDateTime") else {
+        fail .Missing { what: "UTCDateTime" }
+    }
+    let .Some(time) = child_of(a.tree, utc, NS_SCHEMA, "Time") else { fail .Missing { what: "Time" } }
+    let .Some(date) = child_of(a.tree, utc, NS_SCHEMA, "Date") else { fail .Missing { what: "Date" } }
+    let year = number_child(a.tree, date, "Year")?
+    let month = number_child(a.tree, date, "Month")?
+    let day = number_child(a.tree, date, "Day")?
+    let hour = number_child(a.tree, time, "Hour")?
+    let minute = number_child(a.tree, time, "Minute")?
+    let second = number_child(a.tree, time, "Second")?
+    let .Some(ms) = unix_ms(year, month, day, hour, minute, second) else {
+        fail .Missing { what: "UTCDateTime" }
+    }
+    ms
+}
+
+priv fn service_address(text: Option<str>) -> Option<str> {
+    let .Some(url) = text else { return .None }
+    if url.len() > 2048 || split_url(url).is_none() { .None } else { .Some(url.clone()) }
+}
+
+/// The answer to `Call.Capabilities` or `Call.Services`. Only http and https
+/// addresses are kept.
+pub fn Answer.services(a: Answer) -> Services fails { Error } {
+    let found = Services { media: .None, ptz: .None, events: .None }
+    if child_of(a.tree, a.body, NS_DEVICE, "GetServicesResponse") is .Some(r) {
+        for s in named_children(a.tree, r, NS_DEVICE, "Service") {
+            let .Some(ns) = field_of(a.tree, s, NS_DEVICE, "Namespace") else { continue }
+            let address = service_address(field_of(a.tree, s, NS_DEVICE, "XAddr"))
+            if ns == NS_MEDIA { found.media = address }
+            else if ns == NS_PTZ { found.ptz = address }
+            else if ns == NS_EVENTS { found.events = address }
+        }
+        return found
+    }
+    let r = response_of(a, NS_DEVICE, "GetCapabilitiesResponse")?
+    let .Some(caps) = child_of(a.tree, r, NS_DEVICE, "Capabilities") else {
+        fail .Missing { what: "Capabilities" }
+    }
+    if child_of(a.tree, caps, NS_SCHEMA, "Media") is .Some(m) {
+        found.media = service_address(field_of(a.tree, m, NS_SCHEMA, "XAddr"))
+    }
+    if child_of(a.tree, caps, NS_SCHEMA, "PTZ") is .Some(p) {
+        found.ptz = service_address(field_of(a.tree, p, NS_SCHEMA, "XAddr"))
+    }
+    if child_of(a.tree, caps, NS_SCHEMA, "Events") is .Some(e) {
+        found.events = service_address(field_of(a.tree, e, NS_SCHEMA, "XAddr"))
+    }
+    found
+}
