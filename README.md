@@ -39,6 +39,16 @@ installs the tagged dependency in an empty package cache and checks its output.
 `make interop` uses Python 3’s XML library to check a GetStreamUri request
 and generate a response with independent namespace prefixes. It runs offline.
 
+## Related Blood libraries
+
+- [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
+- [mqtt.blood](https://github.com/rvben/mqtt.blood) Publish events and subscribe to commands over MQTT 3.1.1.
+- [rtc.blood](https://github.com/rvben/rtc.blood) Send media over WebRTC with an experimental transport.
+- [h264.blood](https://github.com/rvben/h264.blood) Decode progressive H.264 video into YCbCr planes in pure Blood.
+- [bitstream.blood](https://github.com/rvben/bitstream.blood) Read H.264 and H.265 picture headers for hardware decoding.
+- [vision.blood](https://github.com/rvben/vision.blood) Prepare images for detection, measure motion and track objects.
+- [onnx.blood](https://github.com/rvben/onnx.blood) Run float32 models with an installed copy of ONNX Runtime.
+
 ## License
 
 [MIT](LICENSE).
