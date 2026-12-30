@@ -32,3 +32,17 @@ interop: deps
 	mkdir -p .build
 	cd interop && $(COMPILER) build interop.main --dev -o ../.build/interop
 	python3 -B interop/check.py .build/interop
+
+# Exercise the selected compiler even when the workspace pins a different version.
+.PHONY: compat
+compat: export BLOOD_TOOLCHAIN := local
+compat: export BLOOD_NO_VERDICT_CACHE := 1
+compat:
+	$(BLOOD) --version
+	@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	mkdir "$$work/example" "$$work/interop"; \
+	cp Makefile *.blood package.lock "$$work/"; \
+	cp example/*.blood example/expected.txt "$$work/example/"; \
+	cp interop/*.blood interop/check.py "$$work/interop/"; \
+	cd "$$work"; "$(COMPILER)" pkg update; \
+	$(MAKE) -j1 check BLOOD="$(COMPILER)"

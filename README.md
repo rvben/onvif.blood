@@ -40,6 +40,20 @@ installs the tagged dependency in an empty package cache and checks its output.
 requests. It tests profile token escaping, SOAP 1.1 and 1.2 URI responses and
 elements with the same local name in different namespaces. It runs offline.
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+This needs Python 3 and network access. The XML dependency follows the compiler version.
+The target updates the lock in a temporary copy and leaves the workspace lock unchanged.
+
 ## Related Blood libraries
 
 - [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
