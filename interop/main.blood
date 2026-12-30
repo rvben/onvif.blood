@@ -1,13 +1,29 @@
 namespace interop
 
-fn main() needs { std.sys.Stdio } fails { onvif.Error, std.sys.IoError } {
-    let input = std.sys.Stdio.read_all_bytes(4096)?
-    if input.len() == 0 {
-        let call = onvif.request(.StreamUri("porch & yard"), .None, "")
-        std.sys.Stdio.write_out(std.enc.hex_str(call.body))?
-        return
+/// The first byte selects the operation. Without an answer, emit the request.
+fn main() -> u8 needs { std.sys.Stdio } fails { onvif.Error, std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(1048577)?
+    if input.is_empty() { return 1 }
+    let op = input.byte(0)
+    let call: onvif.Call = match op {
+        'P' => .Profiles,
+        'S' => .StreamUri("porch & yard"),
+        'J' => .SnapshotUri("porch & yard"),
+        _ => return 1,
     }
-    let answer = onvif.Answer.read(200, .None, input)?
-    let uri = answer.stream_uri()?
-    std.sys.Stdio.write_out(uri)?
+    if input.len() == 1 {
+        let request = onvif.request(call, .None, "")
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(request.body))?
+        return 0
+    }
+    let answer = onvif.Answer.read(200, .None, input.view_of()[1..input.len()])?
+    if op == 'P' {
+        for p in answer.profiles()? {
+            std.sys.Stdio.write_out("${p.token}\n")?
+        }
+    } else {
+        let uri = if op == 'S' { answer.stream_uri()? } else { answer.snapshot_uri()? }
+        std.sys.Stdio.write_out(uri)?
+    }
+    0
 }

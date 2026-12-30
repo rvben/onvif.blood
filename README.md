@@ -36,8 +36,9 @@ rtsp://192.0.2.10/live
 checks the current commit in a separate project. After a release, `make installed`
 installs the tagged dependency in an empty package cache and checks its output.
 
-`make interop` uses Python 3’s XML library to check a GetStreamUri request
-and generate a response with independent namespace prefixes. It runs offline.
+`make interop` uses Python 3’s XML library to check profile, stream and snapshot
+requests. It tests profile token escaping, SOAP 1.1 and 1.2 URI responses and
+elements with the same local name in different namespaces. It runs offline.
 
 ## Related Blood libraries
 
